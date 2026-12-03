@@ -97,11 +97,18 @@ class TranslocationSettings:
     exclude_border_cells: bool = True  # as "Exclude on edges"
     # ---- per-cell lab protocol: target (green)
     rolling_ball_radius: float = 50.0  # Subtract Background radius in px; 0 = off
+    # Nuc_Mean, Cyto_Mean and Background_Mean on "corrected" = the target after the rolling ball (the ImageJ
+    # protocol) or "raw" = the raw target, the rolling ball then only finding the cells; with the rolling ball on, the
+    # other one is reported alongside (nc_raw or nc_rolling_ball, with the background of the cell-free area)
+    measure_on: str = "corrected"
     background: str = "auto"  # Background_Mean: "auto" (cell-free area) | "manual" | "none"
     background_value: float = 0.0
     # cytoplasm: "cell" = boundary 1 (nucleus) to boundary 2 (the cell outlined on the target),
     # "ring" = a ring around the nucleus, "territory" = all cell pixels within reach of the nucleus
     cytoplasm: str = "cell"
+    # a second cytoplasm measured alongside, with the same nuclei and background (nc_ring, nc_cell or nc_territory):
+    # "auto" = the ring in a whole-cell run and the whole cell otherwise, "none" = off
+    second_cytoplasm: str = "auto"
     ring_gap_px: float = 0.0  # gap left between the nucleus and its cytoplasm
     ring_width_px: float | None = None  # None = 0.3 x nucleus diameter
     territory_px: float | None = None  # None = 1.0 x nucleus diameter
@@ -323,6 +330,29 @@ def fallback_smoothing(sigma: float) -> float:
 
 
 FALLBACK_OFF = ("", "none", "off", "false", "no")
+MEASURE_ON = ("corrected", "raw")
+CYTOPLASM_KINDS = ("cell", "ring", "territory")
+NEIGHBOUR_RADIUS = 2.5  # neighbours: other nuclei whose centre lies within this many nucleus diameters
+
+
+def measure_on(s: "TranslocationSettings") -> str:
+    """Which target image the means are measured on: "corrected" (after the rolling ball) or "raw"."""
+    v = str(s.measure_on or "corrected").strip().lower()
+    if v not in MEASURE_ON:
+        raise ValueError(f"unknown measure_on '{v}': use corrected or raw")
+    return v
+
+
+def second_cytoplasm(s: "TranslocationSettings") -> str:
+    """The cytoplasm measured alongside the main one ("cell", "ring" or "territory"), or "" for none."""
+    v = str(s.second_cytoplasm or "").strip().lower()
+    if v in FALLBACK_OFF:
+        return ""
+    if v == "auto":
+        v = "ring" if s.cytoplasm == "cell" else "cell"
+    if v not in CYTOPLASM_KINDS:
+        raise ValueError(f"unknown second_cytoplasm '{v}': use auto, none, {', '.join(CYTOPLASM_KINDS)}")
+    return "" if v == s.cytoplasm else v
 
 
 def fallback_setting(s: "TranslocationSettings") -> str:
@@ -793,6 +823,11 @@ def _stats(v: np.ndarray, prefix: str) -> dict:
     }
 
 
+def _ratio(a: float, b: float) -> float:
+    """a / b for a positive denominator, else NaN."""
+    return float(a / b) if math.isfinite(a) and math.isfinite(b) and b > 0 else math.nan
+
+
 def _per_cell(labels, nuclear_mask, n_raw, t_raw, valid, saturated, d, s):
     """The lab protocol: particle filters, rolling ball, background-corrected means per cell."""
     from skimage.measure import regionprops_table
@@ -804,10 +839,16 @@ def _per_cell(labels, nuclear_mask, n_raw, t_raw, valid, saturated, d, s):
     n = int(labels.max())
     a_ref = math.pi * (d / 2.0) ** 2
 
-    # target: Process > Subtract Background (rolling ball), measured without further filtering
+    # target: Process > Subtract Background (rolling ball), measured without further filtering; or the raw target,
+    # the rolling ball then only finding the cells. With the rolling ball on, the other image is measured as well.
+    use_raw = measure_on(s) == "raw"
+    second = second_cytoplasm(s)
     radius = float(s.rolling_ball_radius or 0)
     corrected = subtract_background(t_raw, radius) if radius > 0 else t_raw
-    g = corrected.astype(np.float64)
+    measured = t_raw if use_raw else corrected
+    g = measured.astype(np.float64)
+    other = (corrected if use_raw else t_raw) if radius > 0 else None
+    other_name = ("nc_rolling_ball" if use_raw else "nc_raw") if radius > 0 else ""
     g_f = _median(corrected, s.median_size)  # only for deciding which pixels belong to cells
 
     # where the cells are: target above the background noise, or nuclear stain
@@ -826,7 +867,7 @@ def _per_cell(labels, nuclear_mask, n_raw, t_raw, valid, saturated, d, s):
     cells_lab = None
     outline_thr = math.nan
     seed_ok = np.ones(n + 1, bool)
-    if whole:
+    if whole or second == "cell":
         sc = float(s.cell_smoothing_px or 0)
         g_s = ndi.gaussian_filter(corrected.astype(np.float32), sc) if sc > 0 else corrected.astype(np.float32)
         m_s, sd_s = estimate_background(g_s, outside if outside.any() else valid)
@@ -837,55 +878,74 @@ def _per_cell(labels, nuclear_mask, n_raw, t_raw, valid, saturated, d, s):
             outline_thr = compute_threshold(g_s, s.cell_threshold, valid, s.cell_threshold_value,
                                             s.legacy_inclusive_threshold).value
         cell_area = (g_s > outline_thr) & valid
-        seed_ok = np.bincount(labels.ravel(), minlength=n + 1) >= max(2.0, 0.1 * a_ref)
-        seed_ok[0] = False
+        seeds = np.bincount(labels.ravel(), minlength=n + 1) >= max(2.0, 0.1 * a_ref)
+        seeds[0] = False
         # the noise-level contour includes the blur halo (optics ~1 px plus the smoothing): the
         # outer edge goes to its half maximum; an ImageJ or manual threshold is kept as drawn
         halo = 2.5 * math.hypot(1.0, sc) if noise else 0.0
-        cells_lab = outline_cells(g_s, cell_area, np.where(seed_ok[labels], labels, 0), d, valid, m_s, halo)
-        cellish |= _remove_small(cell_area, max(9, int(0.1 * a_ref))) | (cells_lab > 0)
+        cells_lab = outline_cells(g_s, cell_area, np.where(seeds[labels], labels, 0), d, valid, m_s, halo)
+        if whole:  # only the main cytoplasm decides which cells count and where the background is
+            seed_ok = seeds
+            cellish |= _remove_small(cell_area, max(9, int(0.1 * a_ref))) | (cells_lab > 0)
         del g_s
 
-    # Background_Mean: mean grey value of the corrected target in the cell-free area
+    # Background_Mean: mean grey value of the measured target in the cell-free area
     free = valid & ~_dilate(cellish, max(2, int(round(0.15 * d))))
     n_free = int(free.sum())
+    enough_free = n_free >= max(1000, 0.002 * valid.sum())
+
+    def cell_free_mean(img: np.ndarray) -> float:
+        if enough_free:
+            return float(img[free].astype(np.float64).mean())
+        return float(estimate_background(img, outside if outside.any() else valid)[0])
+
     if s.background == "none":
         bgm, source = 0.0, "none"
     elif s.background == "manual":
         bgm, source = float(s.background_value), "manual"
-    elif n_free >= max(1000, 0.002 * valid.sum()):
-        bgm, source = float(g[free].mean()), "mean of the cell-free area"
     else:
-        bgm = float(estimate_background(corrected, outside if outside.any() else valid)[0])
-        source = "most common value outside nuclei"
-        warns.append("almost no cell-free area in this field: Background_Mean was taken as the most common "
-                     "target value outside nuclei; consider a manual value")
+        bgm = cell_free_mean(measured)
+        source = "mean of the cell-free area" if enough_free else "most common value outside nuclei"
+        if not enough_free:
+            warns.append("almost no cell-free area in this field: Background_Mean was taken as the most common "
+                         "target value outside nuclei; consider a manual value")
+    # the other image always takes its background from the cell-free area (a manual value is for the measured one)
+    bg_other = (0.0 if s.background == "none" else cell_free_mean(other)) if other is not None else math.nan
 
     # cytoplasm: from boundary 1 to boundary 2 (the whole cell minus every nucleus), or a ring
     # around each nucleus (or its territory) split between neighbours
     gap = float(s.ring_gap_px or 0)
     blocked = _dilate(nuclear_any, gap)
-    reach = math.nan
-    if whole:
-        cyto = np.where((cells_lab > 0) & ~blocked & valid, cells_lab, 0)
-        cyto_before = cyto
-    else:
-        if s.cytoplasm == "territory":
+    nearest_px: dict = {}
+
+    def cytoplasm(kind: str) -> tuple[np.ndarray, np.ndarray, float]:
+        """Cytoplasm labels of each nucleus, the same before dropping off-cell pixels, and the reach in px."""
+        if kind == "cell":
+            c = np.where((cells_lab > 0) & ~blocked & valid, cells_lab, 0)
+            return c, c, math.nan
+        if kind == "territory":
             reach = float(s.territory_px) if s.territory_px else float(d)
         else:
             reach = float(s.ring_width_px) if s.ring_width_px else max(2.0, float(round(0.3 * d)))
         if n:
-            dist_bg, (iy, ix) = ndi.distance_transform_edt(labels == 0, return_indices=True)
-            nearest = labels[iy, ix]
+            if not nearest_px:
+                dist_bg, (iy, ix) = ndi.distance_transform_edt(labels == 0, return_indices=True)
+                nearest_px.update(dist=dist_bg, label=labels[iy, ix])
+                del iy, ix
+            dist_bg, nearest = nearest_px["dist"], nearest_px["label"]
             inner = np.where(dist_bg <= gap, nearest, 0) if gap > 0 else labels
             outer = np.where(dist_bg <= gap + reach, nearest, 0)
-            del iy, ix, dist_bg
         else:
             inner = outer = labels
-        cyto = np.where((inner == 0) & ~blocked & valid, outer, 0)
-        cyto_before = cyto.copy()
+        c = np.where((inner == 0) & ~blocked & valid, outer, 0)
+        before = c.copy()
         if s.restrict_to_cells:
-            cyto = np.where(on_cells, cyto, 0)
+            c = np.where(on_cells, c, 0)
+        return c, before, reach
+
+    cyto, cyto_before, reach = cytoplasm(s.cytoplasm)
+    cyto2, _, reach2 = cytoplasm(second) if second else (None, None, math.nan)
+    nearest_px.clear()
 
     nuc_meas = _erode_labels(labels, s.nucleus_erode_px)
     counts_er = np.bincount(nuc_meas.ravel(), minlength=n + 1)
@@ -903,6 +963,13 @@ def _per_cell(labels, nuclear_mask, n_raw, t_raw, valid, saturated, d, s):
 
     n_cnt, n_sum = sums(nuc_meas, g)
     c_cnt, c_sum = sums(cyto, g)
+    if other is not None:
+        g_o = other.astype(np.float64)
+        n_sum_o = sums(nuc_meas, g_o)[1]
+        c_sum_o = sums(cyto, g_o)[1]
+        del g_o
+    if cyto2 is not None:
+        c2_cnt, c2_sum = sums(cyto2, g)
     sat_f = saturated.ravel().astype(np.float64)
     n_sat = np.bincount(labels.ravel(), weights=sat_f, minlength=n + 1)
     n_all = np.bincount(labels.ravel(), minlength=n + 1).astype(np.float64)
@@ -922,14 +989,27 @@ def _per_cell(labels, nuclear_mask, n_raw, t_raw, valid, saturated, d, s):
     if whole:
         cell_border[np.concatenate([cells_lab[0], cells_lab[-1], cells_lab[:, 0], cells_lab[:, -1]])] = True
         cell_border[0] = False
+    if cells_lab is not None:
         cell_px = np.bincount(cells_lab.ravel(), minlength=n + 1)
 
     shapes = particle_shape(labels, n)  # ImageJ area, traced perimeter, circularity
-    want = ("label", "centroid", "bbox") + (("solidity",) if s.min_solidity else ())
+    want = ("label", "centroid", "bbox", "solidity")
     if n:
         props = regionprops_table(labels, properties=want)
     else:
-        props = {k: np.array([]) for k in ("label", "centroid-0", "centroid-1", "bbox-0", "bbox-1", "bbox-2", "bbox-3")}
+        props = {k: np.array([]) for k in ("label", "centroid-0", "centroid-1", "bbox-0", "bbox-1", "bbox-2", "bbox-3",
+                                           "solidity")}
+    # neighbours: other nuclei (not specks) whose centre lies within NEIGHBOUR_RADIUS nucleus diameters
+    neighbour_px = NEIGHBOUR_RADIUS * d
+    neighbours = np.zeros(len(props["label"]), dtype=int)
+    if len(props["label"]):
+        from scipy.spatial import cKDTree
+
+        centres = np.column_stack([props["centroid-0"], props["centroid-1"]])
+        real = np.bincount(labels.ravel(), minlength=n + 1)[props["label"].astype(int)] >= max(2.0, 0.1 * a_ref)
+        if real.any():
+            found = cKDTree(centres[real]).query_ball_point(centres, neighbour_px, return_length=True)
+            neighbours = np.asarray(found, dtype=int) - real.astype(int)
     size_min = float(s.size_min_px2 or 0)
     size_max = float(s.size_max_px2) if s.size_max_px2 else math.inf
     px = float(s.pixel_size_um) if s.pixel_size_um else None
@@ -997,13 +1077,22 @@ def _per_cell(labels, nuclear_mask, n_raw, t_raw, valid, saturated, d, s):
             "cytoplasm_coverage": float(c_all[lab] / c_before[lab]) if c_before[lab] else 0.0,
             "saturated_fraction_nucleus": float(nsf),
             "saturated_fraction_cytoplasm": float(csf),
+            "nucleus_solidity": float(props["solidity"][i]),
+            "neighbours": int(neighbours[i]),
         }
-        if whole:
+        if other is not None:  # the same cell measured on the other image
+            no = n_sum_o[lab] / n_cnt[lab] if n_cnt[lab] else math.nan
+            co = c_sum_o[lab] / c_cnt[lab] if c_cnt[lab] else math.nan
+            row[other_name] = _ratio(no - bg_other, co - bg_other)
+        if cyto2 is not None:  # and with the second cytoplasm
+            c2 = c2_sum[lab] / c2_cnt[lab] if c2_cnt[lab] >= s.min_cytoplasm_pixels else math.nan
+            row[f"nc_{second}"] = _ratio(nuc_corr, c2 - bgm)
+        if cells_lab is not None:
             row["cell_area_px"] = int(cell_px[lab])
         if px:
             row["nucleus_area_um2"] = area * px * px
             row["nucleus_perimeter_um"] = float(sh["perimeter"]) * px
-            if whole:
+            if cells_lab is not None:
                 row["cell_area_um2"] = float(cell_px[lab]) * px * px
         cells.append(row)
 
@@ -1023,11 +1112,21 @@ def _per_cell(labels, nuclear_mask, n_raw, t_raw, valid, saturated, d, s):
         "cell_threshold": float(cell_thr),
         "cytoplasm_region": s.cytoplasm,
         "cell_outline_threshold": float(outline_thr),
-        "median_cell_area_px": float(np.median([c["cell_area_px"] for c in inc])) if whole and inc else math.nan,
-        "ring_width_px": float(reach) if s.cytoplasm == "ring" else math.nan,
-        "territory_px": float(reach) if s.cytoplasm == "territory" else math.nan,
+        "median_cell_area_px": float(np.median([c["cell_area_px"] for c in inc])) if cells_lab is not None and inc
+        else math.nan,
+        "median_nucleus_area_px": float(np.median([c["nucleus_area_px"] for c in inc])) if inc else math.nan,
+        "median_neighbours": float(np.median([c["neighbours"] for c in inc])) if inc else math.nan,
+        "neighbour_radius_px": float(neighbour_px),
+        "measure_on": "raw" if use_raw else "corrected",
+        "second_cytoplasm": second or "none",
+        "ring_width_px": float(reach if s.cytoplasm == "ring" else reach2 if second == "ring" else math.nan),
+        "territory_px": float(reach if s.cytoplasm == "territory" else reach2 if second == "territory" else math.nan),
         "ring_gap_px": gap,
     }
+    for k in ([other_name] if other is not None else []) + ([f"nc_{second}"] if cyto2 is not None else []):
+        v = np.array([c[k] for c in inc], dtype=np.float64)
+        v = v[np.isfinite(v)]
+        summ[f"median_{k}"] = float(np.median(v)) if v.size else math.nan
     nc_inc = np.array([c["nc_ratio"] for c in inc], dtype=np.float64)
     if s.responder_ratio is not None and nc_inc.size:
         summ["responder_fraction"] = float(np.mean(nc_inc > s.responder_ratio))

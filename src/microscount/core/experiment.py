@@ -89,6 +89,31 @@ def paired(a, b) -> tuple[float, float]:
     return float(r.statistic), float(r.pvalue)
 
 
+def paired_log(a, b) -> dict:
+    """Paired comparison of b with a on the log scale, for ratios such as N/C or fold changes.
+
+    ``ratio`` is the geometric mean of b/a over the pairs; with at least three pairs, ``ci_low`` and ``ci_high`` are
+    its 95% confidence interval (t distribution on the log ratios) and ``t``, ``p`` the paired t-test of the log
+    values (``p`` is NaN when every pair gives the same ratio).
+    """
+    from scipy import stats
+
+    d = np.array([math.log(y / x) for x, y in zip(a, b) if math.isfinite(x) and math.isfinite(y) and x > 0 and y > 0])
+    out = {"ratio": NAN, "ci_low": NAN, "ci_high": NAN, "t": NAN, "p": NAN, "n": int(d.size)}
+    if d.size == 0:
+        return out
+    m = float(d.mean())
+    out["ratio"] = math.exp(m)
+    if d.size >= 3:
+        se = float(d.std(ddof=1)) / math.sqrt(d.size)
+        half = float(stats.t.ppf(0.975, d.size - 1)) * se
+        out["ci_low"], out["ci_high"] = math.exp(m - half), math.exp(m + half)
+        if se > 0:
+            out["t"] = m / se
+            out["p"] = float(2 * stats.t.sf(abs(out["t"]), d.size - 1))
+    return out
+
+
 def describe(v, prefix: str) -> dict:
     """Median, quartiles, mean and SD of the finite values, keys suffixed with ``prefix``."""
     v = np.asarray([x for x in v if math.isfinite(x)], dtype=np.float64)

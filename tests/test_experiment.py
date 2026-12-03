@@ -217,7 +217,8 @@ def test_run_combine_and_command_line(tmp_path):
     from openpyxl import load_workbook
 
     wb = load_workbook(out / "results.xlsx", read_only=True)
-    assert wb.sheetnames[:6] == ["Read me", "Summary", "Comparisons", "Conditions", "Fields", "Cells"]
+    assert wb.sheetnames[:8] == ["Read me", "Summary", "Comparisons", "Sensitivity", "Conditions", "Shape", "Fields",
+                                 "Cells"]
     _numbers_are_numbers(out / "results.xlsx")
     doc = yaml.safe_load((out / "settings.yaml").read_text(encoding="utf-8"))
     assert doc["settings"]["control_condition"] == "vehicle"
@@ -266,3 +267,79 @@ def _csv(path):
 
     with open(path, newline="", encoding="utf-8-sig") as f:
         return list(csv.DictReader(f))
+
+
+# ---------------------------------------------------------------------- ratios, fold ratios, shape, sensitivity
+
+
+def test_ratio_confidence_interval_and_fold_ratio():
+    vals = {"1": {"veh": 1.0, "veh+s": 2.0, "drug": 1.1, "drug+s": 1.9},
+            "2": {"veh": 1.2, "veh+s": 2.6, "drug": 1.0, "drug+s": 2.0},
+            "3": {"veh": 0.9, "veh+s": 2.1, "drug": 0.95, "drug+s": 1.5}}
+    fields = [{"field": f"{rep}{cond}{k}", "condition": cond, "repetition": rep, "median_nc": v * x}
+              for rep, conds in vals.items() for cond, v in conds.items() for k, x in ((1, 0.95), (2, 1.05))]
+    design = ExperimentDesign(control="veh", references={"drug+s": "drug"},
+                              comparisons=[["veh+s", "drug+s"], ["drug", "drug+s"], ["veh", "drug"]])
+    exp = summarise_experiment(fields, [], design)
+    comp = {(c["repetition"], c["condition_a"], c["condition_b"]): c for c in exp.comparisons}
+    a = np.array([vals[r]["veh+s"] for r in vals])
+    b = np.array([vals[r]["drug+s"] for r in vals])
+    d = np.log(b / a)
+    half = stats.t.ppf(0.975, 2) * d.std(ddof=1) / math.sqrt(3)
+    allr = comp[("all", "veh+s", "drug+s")]
+    assert allr["ratio"] == pytest.approx(math.exp(d.mean()))
+    assert (allr["ratio_ci_low"], allr["ratio_ci_high"]) == pytest.approx((math.exp(d.mean() - half),
+                                                                           math.exp(d.mean() + half)))
+    assert allr["paired_p_log"] == pytest.approx(stats.ttest_rel(np.log(b), np.log(a)).pvalue)
+    # does the drug change the response? (drug+s / drug) / (veh+s / veh), paired on the logarithms
+    fa = a / np.array([vals[r]["veh"] for r in vals])
+    fb = b / np.array([vals[r]["drug"] for r in vals])
+    assert comp[("2", "veh+s", "drug+s")]["fold_ratio"] == pytest.approx(fb[1] / fa[1])
+    assert allr["fold_ratio"] == pytest.approx(math.exp(np.mean(np.log(fb / fa))))
+    assert allr["fold_ratio_p"] == pytest.approx(stats.ttest_rel(np.log(fb), np.log(fa)).pvalue)
+    assert allr["fold_reference_a"] == "veh" and allr["fold_reference_b"] == "drug"
+    # no fold ratio where one condition is the other's reference, or a condition is its own
+    assert "fold_ratio" not in comp[("all", "drug", "drug+s")] and "fold_ratio" not in comp[("all", "veh", "drug")]
+
+
+def test_size_matched_comparison():
+    from microscount.bio.experiment import size_matched_ratio
+
+    rng = np.random.default_rng(3)
+
+    def cells(n, area, effect=1.0):
+        a = np.exp(rng.normal(np.log(area), 0.35, n))
+        nc = (0.6 + 0.0004 * a) * effect * np.exp(rng.normal(0, 0.05, n))  # N/C rises with cell size
+        return [{"nc_ratio": float(x), "cell_area_px": float(y), "nucleus_area_px": 300.0} for x, y in zip(nc, a)]
+
+    small, big = cells(1500, 1500), cells(1500, 2000)
+    plain = np.median([c["nc_ratio"] for c in big]) / np.median([c["nc_ratio"] for c in small])
+    ratio, share = size_matched_ratio(small, big)
+    assert plain > 1.1 and ratio == pytest.approx(1.0, abs=0.03) and share > 0.6  # the size effect is gone
+    assert size_matched_ratio(small, cells(1500, 2000, effect=1.2))[0] == pytest.approx(1.2, rel=0.04)
+    assert math.isnan(size_matched_ratio(small[:15], big[:15])[0])  # too few cells
+
+
+def test_shape_and_sensitivity_notes():
+    fields, cells = [], []
+    for rep in ("1", "2", "3"):
+        for cond, nc, ring, area in (("veh", 1.5, 1.2, 2000.0), ("drug", 1.6, 1.1, 1400.0)):
+            for k in (1, 2):
+                fid = f"{rep}{cond}{k}"
+                fields.append({"field": fid, "condition": cond, "repetition": rep, "median_nc": nc,
+                               "median_nc_ring": ring})
+                cells += [{"field": fid, "condition": cond, "repetition": rep, "included": True, "nc_ratio": nc,
+                           "cell_area_px": area * (1 + 0.002 * j), "nucleus_area_px": 300.0, "neighbours": 3}
+                          for j in range(60)]
+    exp = summarise_experiment(fields, cells, ExperimentDesign(control="veh"))
+    shape = {(r["repetition"], r["condition"]): r for r in exp.shape}
+    assert shape[("1", "drug")]["cell_area_vs_reference"] == pytest.approx(0.7, rel=0.01)
+    assert shape[("1", "drug")]["reference"] == "veh" and shape[("1", "veh")]["reference"] == ""
+    assert any(n.startswith("Cell size: the median cell area of drug is 0.70× in repetition 1") for n in exp.notes)
+    s = next(r for r in exp.sensitivity if r["repetition"] == "all")
+    assert s["difference_pct"] == pytest.approx(100 * (1.6 / 1.5 - 1))
+    assert s["difference_pct_ring"] == pytest.approx(100 * (1.1 / 1.2 - 1))
+    assert math.isnan(s["difference_pct_size_matched"])  # the cell sizes do not overlap
+    assert s["measures_agree"] is False
+    assert any(n.startswith("drug vs veh: the direction of the difference depends on how N/C is measured")
+               for n in exp.notes)

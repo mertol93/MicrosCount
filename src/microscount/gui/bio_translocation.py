@@ -33,6 +33,10 @@ CHANNELS = [("Automatic", "auto"), ("Blue", "blue"), ("Green", "green"), ("Red",
 BACKGROUND = [("Cell-free area (automatic)", "auto"), ("Manual value", "manual"), ("None", "none")]
 CYTOPLASM = [("Whole cell: nucleus to cell outline", "cell"), ("Perinuclear ring", "ring"),
              ("Cell territory", "territory")]
+SECOND_CYTOPLASM = [("Automatic: the ring, or the whole cell", "auto"), ("Whole cell", "cell"),
+                    ("Perinuclear ring", "ring"), ("Cell territory", "territory"), ("Nothing", "none")]
+MEASURE_ON = [("Target after the rolling ball (ImageJ protocol)", "corrected"),
+              ("Raw target (the rolling ball only finds the cells)", "raw")]
 CELL_THRESHOLD = [("Automatic: above the background noise", "noise")] + \
                  [(v, k) for k, v in METHOD_LABELS.items()]
 
@@ -59,7 +63,10 @@ PAPER_COND_COLS = [("repetition", "Repetition"), ("condition", "Condition"), ("n
                    ("criteria_notes", "Paper criteria")]
 COMP_COLS = [("repetition", "Repetition"), ("condition_b", "Condition"), ("condition_a", "compared with"),
              ("mean_b", "Value"), ("mean_a", "Reference value"), ("difference_pct", "Difference (%)"),
-             ("welch_p", "Welch p (fields)"), ("per_repetition", "Per repetition"), ("paired_p", "Paired p (repetitions)")]
+             ("welch_p", "Welch p (fields)"), ("per_repetition", "Per repetition"),
+             ("paired_p", "Paired p (repetitions)"), ("ratio", "Ratio"), ("ratio_ci_low", "95% CI from"),
+             ("ratio_ci_high", "to"), ("paired_p_log", "Paired p (log)"), ("fold_ratio", "Fold-change ratio"),
+             ("fold_ratio_p", "its p")]
 CONDITION_SOURCE_ITEMS = [("Automatic", "auto"), ("File names", "name"), ("Folder names", "folder")]
 GREY = "color:#52514e"
 
@@ -339,6 +346,16 @@ class TranslocationPage(QWidget):
         self.gap = _dspin(0, 50, 0, 1, 1, suffix=" px", tip="Gap left between the nucleus and its cytoplasm "
                           "(0 = the cytoplasm starts at boundary 1).")
         fa.addRow("Gap around the nucleus:", self.gap)
+        self.second = _combo(SECOND_CYTOPLASM, "A second cytoplasm measured with the same cells and background "
+                             "(Cells sheet: nc_ring, nc_cell or nc_territory), to check that a result does not depend "
+                             "on where the cytoplasm is measured. Automatic: the ring in a whole-cell run, the whole "
+                             "cell otherwise.")
+        fa.addRow("Also measure the cytoplasm as:", self.second)
+        self.measure_on = _combo(MEASURE_ON, "Image on which Nuc_Mean, Cyto_Mean and Background_Mean are measured. "
+                                 "The ImageJ protocol measures after the rolling ball, which also removes part of a "
+                                 "broad, flat cytoplasm; on the raw target the rolling ball only finds the cells. "
+                                 "The other one is reported alongside (nc_raw or nc_rolling_ball).")
+        fa.addRow("Measure intensities on:", self.measure_on)
         self.cell_thr = _combo(CELL_THRESHOLD, "Boundary 2 (whole cell): where the background-subtracted, smoothed "
                                "target counts as cell. Automatic: where it rises above the background noise (see "
                                "below), with the outer edge then moved in to its half maximum so that the blur halo "
@@ -368,12 +385,13 @@ class TranslocationPage(QWidget):
                               self.rb_radius, self.bg, self.ring, self.cb_sat, self.adv_cell_hdr, self.smooth,
                               self.cb_fallback, self.cb_split, self.split_sens, self.diam, self.erode, self.gap,
                               self.cyto, self.cb_restrict, self.cell_sig, self.resp, self.cell_thr, self.cell_thr_val,
-                              self.cell_smooth]
+                              self.cell_smooth, self.second, self.measure_on]
         self.nuc_thr.currentIndexChanged.connect(self._sync_target_threshold)
         self.nuc_thr.currentIndexChanged.connect(self._sync_enabled)
         self.tgt_thr.currentIndexChanged.connect(self._sync_enabled)
         self.bg.currentIndexChanged.connect(self._sync_enabled)
         self.cyto.currentIndexChanged.connect(self._sync_enabled)
+        self.second.currentIndexChanged.connect(self._sync_enabled)
         self.cell_thr.currentIndexChanged.connect(self._sync_enabled)
         lv.addWidget(g3)
 
@@ -573,12 +591,14 @@ class TranslocationPage(QWidget):
         for w in self._cell_widgets:
             w.setEnabled(per_cell)
         cyto = self.cyto.currentData()
-        self.territory.setEnabled(per_cell and cyto == "territory")
-        self.ring.setEnabled(per_cell and cyto == "ring")
-        self.cb_restrict.setEnabled(per_cell and cyto != "cell")
-        self.cell_thr.setEnabled(per_cell and cyto == "cell")
-        self.cell_thr_val.setEnabled(per_cell and cyto == "cell" and self.cell_thr.currentData() == "manual")
-        self.cell_smooth.setEnabled(per_cell and cyto == "cell")
+        second = self.second.currentData()
+        kinds = {cyto, ("ring" if cyto == "cell" else "cell") if second == "auto" else second}
+        self.territory.setEnabled(per_cell and "territory" in kinds)
+        self.ring.setEnabled(per_cell and "ring" in kinds)
+        self.cb_restrict.setEnabled(per_cell and bool(kinds & {"ring", "territory"}))
+        self.cell_thr.setEnabled(per_cell and "cell" in kinds)
+        self.cell_thr_val.setEnabled(per_cell and "cell" in kinds and self.cell_thr.currentData() == "manual")
+        self.cell_smooth.setEnabled(per_cell and "cell" in kinds)
         self.nuc_thr_val.setEnabled(self.nuc_thr.currentData() == "manual")
         self.cb_fallback.setEnabled(per_cell and self.nuc_thr.currentData() != "manual")
         self.tgt_thr_val.setEnabled(self.tgt_thr.currentData() == "manual")
@@ -615,6 +635,8 @@ class TranslocationPage(QWidget):
         s.nucleus_erode_px = self.erode.value()
         s.ring_gap_px = self.gap.value()
         s.cytoplasm = self.cyto.currentData()
+        s.second_cytoplasm = self.second.currentData()
+        s.measure_on = self.measure_on.currentData()
         s.territory_px = self.territory.value() or None
         s.restrict_to_cells = self.cb_restrict.isChecked()
         s.cell_detection_sigmas = self.cell_sig.value()
@@ -666,6 +688,9 @@ class TranslocationPage(QWidget):
         self.erode.setValue(int(s.nucleus_erode_px or 0))
         self.gap.setValue(s.ring_gap_px or 0)
         _set_combo(self.cyto, s.cytoplasm)
+        second = str(s.second_cytoplasm or "none").strip().lower()
+        _set_combo(self.second, "none" if second in ("", "off", "false", "no") else second)
+        _set_combo(self.measure_on, str(s.measure_on or "corrected").strip().lower())
         self.territory.setValue(s.territory_px or 0)
         self.cb_restrict.setChecked(s.restrict_to_cells)
         self.cell_sig.setValue(s.cell_detection_sigmas)
@@ -1072,6 +1097,11 @@ class TranslocationPage(QWidget):
                 f"median C/N {f(S.get('median_cn'))}; Background_Mean {f(S.get('background_mean'), 2)} "
                 f"({S.get('background_source', '')}), rolling ball {S.get('rolling_ball_radius', 0):g} px, "
                 f"nucleus Ø {S['nucleus_diameter_px']:.1f} px, {cyto}")
+            others = [(k, label) for k, label in (("median_nc_ring", "with the ring"), ("median_nc_cell", "whole cell"),
+                                                  ("median_nc_territory", "territory"), ("median_nc_raw", "raw target"),
+                                                  ("median_nc_rolling_ball", "after the rolling ball")) if k in S]
+            if others:
+                parts.append("Same cells, median N/C " + ", ".join(f"{label} {f(S.get(k))}" for k, label in others))
             if S.get("excluded_cells"):
                 parts.append(f"Not measured: {html.escape(S['excluded_cells'])}")
         else:

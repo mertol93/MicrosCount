@@ -26,6 +26,12 @@ METHOD_IMAGEJ = (
     "https://doi.org/10.1109/MC.1983.1654163"
 )
 
+METHOD_SUPERPLOTS = (
+    "Lord, S. J., Velle, K. B., Mullins, R. D., & Fritz-Laylin, L. K. (2020). SuperPlots: Communicating "
+    "reproducibility and variability in cell biology. Journal of Cell Biology, 219(6), e202001064. "
+    "https://doi.org/10.1083/jcb.202001064"
+)
+
 METHOD_POROSITY = (
     "Rabbani, A., & Salehi, S. (2017). Dynamic modeling of the formation damage and mud cake deposition "
     "using filtration theories coupled with SEM image processing. Journal of Natural Gas Science and "
@@ -65,7 +71,7 @@ def citation_text(module: str | None = None) -> str:
         lines += ["The per-cell step re-implements ImageJ's Analyze Particles and Subtract Background "
                   "(rolling ball):", ""]
         lines += ["  " + ln for ln in METHOD_IMAGEJ.split("\n")]
-        lines += [""]
+        lines += ["", "The cells chart (cells.png) is a SuperPlot:", "", "  " + METHOD_SUPERPLOTS, ""]
     if module in (None, "porosity"):
         lines += [
             "SEM porosity is a port of A. Rabbani's SEM_Porosity MATLAB code (BSD-3-Clause); its author asks you to cite:",

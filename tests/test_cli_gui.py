@@ -33,7 +33,11 @@ def test_cli_translocation_and_porosity(tmp_path):
     head = (tmp_path / "out" / "per_cell.csv").read_text(encoding="utf-8-sig").splitlines()[0].split(",")
     assert "cell_area_px" in head and "cytoplasm_pixels" in head
     assert main(["translocation", str(tmp_path), "--cytoplasm", "ring", "--out", str(tmp_path / "out5")]) == 0
-    assert "cell_area_px" not in (tmp_path / "out5" / "per_cell.csv").read_text(encoding="utf-8-sig").splitlines()[0]
+    head = (tmp_path / "out5" / "per_cell.csv").read_text(encoding="utf-8-sig").splitlines()[0].split(",")
+    assert "nc_cell" in head and "cell_area_px" in head  # the whole cell as the second cytoplasm
+    assert main(["translocation", str(tmp_path), "--cytoplasm", "ring", "--second-cytoplasm", "none",
+                 "--out", str(tmp_path / "out5b")]) == 0
+    assert "cell_area_px" not in (tmp_path / "out5b" / "per_cell.csv").read_text(encoding="utf-8-sig").splitlines()[0]
     for value, expected in (("otsu", ("otsu", None)), ("12.5", ("manual", 12.5)), ("auto", ("noise", None))):
         assert main(["translocation", str(tmp_path), "--cell-threshold", value, "--out", str(tmp_path / "out6")]) == 0
         s = yaml.safe_load((tmp_path / "out6" / "settings.yaml").read_text(encoding="utf-8"))["settings"]
@@ -43,6 +47,12 @@ def test_cli_translocation_and_porosity(tmp_path):
     s = yaml.safe_load((tmp_path / "out8" / "settings.yaml").read_text(encoding="utf-8"))["settings"]
     assert s["nuclear_threshold_fallback"] == "none"
     assert main(["translocation", str(tmp_path), "--nuclear-fallback", "nonsense", "--out", str(tmp_path / "o9")]) == 2
+    assert main(["translocation", str(tmp_path), "--measure-on", "raw", "--second-cytoplasm", "none", "--ring-gap", "2",
+                 "--out", str(tmp_path / "o10")]) == 0
+    s = yaml.safe_load((tmp_path / "o10" / "settings.yaml").read_text(encoding="utf-8"))["settings"]
+    assert (s["measure_on"], s["second_cytoplasm"], s["ring_gap_px"]) == ("raw", "none", 2.0)
+    head = (tmp_path / "o10" / "per_cell.csv").read_text(encoding="utf-8-sig").splitlines()[0].split(",")
+    assert "nc_rolling_ball" in head and "nc_ring" not in head and "neighbours" in head
     sem, _ = sem_image(seed=3)
     Image.fromarray(sem).save(tmp_path / "sem.jpg", quality=95)
     assert main(["materials", "porosity", str(tmp_path / "sem.jpg"), "--n-thresholds", "2", "--out",
@@ -111,14 +121,17 @@ def test_gui_smoke(tmp_path, monkeypatch):
     p._hover(int(c["x"]) + 18, int(c["y"]))  # in the cytoplasm, between the boundaries
     assert f"cell {c['cell']}:" in p.hover_label.text()
     # the cytoplasm choice and the cell outline settings round-trip
-    assert not p.cell_thr_val.isEnabled() and not p.ring.isEnabled() and not p.cb_restrict.isEnabled()
+    # (the ring is the second cytoplasm of a whole-cell run, so its settings apply)
+    assert not p.cell_thr_val.isEnabled() and p.ring.isEnabled() and p.cb_restrict.isEnabled()
     p.cell_thr.setCurrentIndex(p.cell_thr.findData("manual"))
     p.cell_thr_val.setValue(9.5)
     s = p.get_settings()
     assert p.cell_thr_val.isEnabled()
     assert (s.cytoplasm, s.cell_threshold, s.cell_threshold_value) == ("cell", "manual", 9.5)
     p.cyto.setCurrentIndex(p.cyto.findData("ring"))
-    assert p.ring.isEnabled() and not p.cell_thr.isEnabled() and p.get_settings().cytoplasm == "ring"
+    assert p.ring.isEnabled() and p.cell_thr.isEnabled() and p.get_settings().cytoplasm == "ring"
+    p.second.setCurrentIndex(p.second.findData("none"))
+    assert not p.cell_thr.isEnabled()  # no whole cell measured at all
     p.apply_settings(s)
     assert p.cyto.currentData() == "cell" and p.cell_thr.currentData() == "manual" and p.cell_thr_val.value() == 9.5
     p.apply_settings(type(s)())
@@ -135,6 +148,18 @@ def test_gui_smoke(tmp_path, monkeypatch):
     assert not p.cb_fallback.isEnabled()
     p.apply_settings(type(s)())
     assert p.cb_fallback.isEnabled()
+    # the image the means are measured on and the second cytoplasm round-trip; the ring width follows the ring
+    assert p.get_settings().measure_on == "corrected" and p.get_settings().second_cytoplasm == "auto"
+    assert p.ring.isEnabled()  # whole cell, with the ring as the second cytoplasm
+    p.second.setCurrentIndex(p.second.findData("none"))
+    assert not p.ring.isEnabled()
+    p.measure_on.setCurrentIndex(p.measure_on.findData("raw"))
+    other = p.get_settings()
+    assert (other.measure_on, other.second_cytoplasm) == ("raw", "none")
+    p.apply_settings(type(s)())
+    p.apply_settings(other)
+    assert p.measure_on.currentData() == "raw" and p.second.currentData() == "none"
+    p.apply_settings(type(s)())
     p.cb_cell.setChecked(False)
     assert p.get_settings().method == "paper"
     p.run_preview()

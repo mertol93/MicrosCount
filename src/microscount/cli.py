@@ -84,6 +84,10 @@ def _translocation_args(t: argparse.ArgumentParser) -> None:
                         "(default isodata; none = off)")
     g.add_argument("--rolling-ball", type=float, metavar="PX",
                    help="Subtract Background radius for the target channel in px (default 50; 0 = off)")
+    g.add_argument("--measure-on", choices=["corrected", "raw"],
+                   help="intensities for N/C: corrected = the target after the rolling ball (default, the ImageJ "
+                        "protocol) or raw = the raw target (the rolling ball then only finds the cells); the other is "
+                        "reported alongside")
     g.add_argument("--background", metavar="auto|none|VALUE",
                    help="Background_Mean: auto = mean of the cell-free area (default), none, or a number")
     g.add_argument("--cytoplasm", choices=["cell", "ring", "territory"],
@@ -93,8 +97,13 @@ def _translocation_args(t: argparse.ArgumentParser) -> None:
                    help="cell outlines: auto = above the background noise, edge at half maximum (default), an "
                         "automatic threshold method (" + ", ".join(k for k in METHOD_LABELS if k != "manual") + ") "
                         "or a grey value of the background-subtracted target")
+    g.add_argument("--second-cytoplasm", choices=["auto", "none", "cell", "ring", "territory"],
+                   help="a second cytoplasm measured alongside with the same cells: auto (default) = the ring in a "
+                        "whole-cell run, the whole cell otherwise")
     g.add_argument("--ring-width", type=float, metavar="PX", help="width of the cytoplasmic ring (default 0.3 x "
                    "nucleus diameter)")
+    g.add_argument("--ring-gap", type=float, metavar="PX", help="gap left between the nucleus and its cytoplasm "
+                   "(default 0; 1-2 px keeps blur from the nucleus out of the cytoplasm)")
     g.add_argument("--keep-edge-cells", action="store_true",
                    help="measure cells whose nucleus or outline touches the image edge too")
     t.add_argument("--out", help="output folder")
@@ -218,6 +227,12 @@ def cmd_translocation(a) -> int:
                 return 2
     if a.cytoplasm:
         s.cytoplasm = a.cytoplasm
+    if a.measure_on:
+        s.measure_on = a.measure_on
+    if a.second_cytoplasm:
+        s.second_cytoplasm = a.second_cytoplasm
+    if a.ring_gap is not None:
+        s.ring_gap_px = a.ring_gap
     if a.cell_threshold:
         from .core.thresholds import METHOD_LABELS
 

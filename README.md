@@ -79,22 +79,26 @@ Repetitions analysed at different times can be put together afterwards with **Co
 | **Field** | median N/C of its measured cells (per cell), or the paper-method N/C |
 | **Condition, in each repetition** | mean ± SD of its field values; fold change = value ÷ value of its reference condition (the control unless set) in the same repetition; responders = share of cells above the 95th percentile of the control's cells in the same repetition (adjustable) |
 | **Condition, across repetitions** | mean ± SD of the repetition values |
-| **Comparison** | in each repetition: difference and Welch's t-test on the field values; across repetitions: the difference in each repetition, whether its direction agrees, and a paired t-test on the repetition values when there are at least three repetitions |
+| **Comparison** | in each repetition: difference and Welch's t-test on the field values; across repetitions: the difference in each repetition, whether its direction agrees, and a paired t-test on the repetition values when there are at least three repetitions; the ratio B/A as a geometric mean with its 95% confidence interval and a paired t-test on the logarithms |
+| **Fold-change ratio** | for two conditions that each have their own reference (drug + stimulus against drug, vehicle + stimulus against vehicle): fold change of one ÷ fold change of the other, per repetition and across repetitions with its 95% confidence interval and a paired t-test on the log fold changes. It answers whether the drug changes the response; 1 = no change |
+| **Sensitivity** | every comparison again with the other measures of N/C the run holds (raw intensities or after the rolling ball, the second cytoplasm) and for cells of matched size, so that a result that depends on how N/C is measured is noted |
 
-Fields from one dish are technical replicates, so the within-repetition test is exploratory; the repetitions are the independent replicates. Paper-method means leave out fields whose automatic threshold failed (nuclear mask over 60% or under 0.2% of the field, or target mask over 97% or under 0.5%); this can be switched off.
+Fields from one dish are technical replicates, so the within-repetition test is exploratory; the repetitions are the independent replicates, and with three of them the confidence intervals are the more useful measure of what the data allow. Paper-method means leave out fields whose automatic threshold failed (nuclear mask over 60% or under 0.2% of the field, or target mask over 97% or under 0.5%); this can be switched off.
 
 ### What you get
 
 | File | Contents |
 |---|---|
-| `results.xlsx` | *Read me* (what every number means), *Summary*, *Comparisons*, *Conditions*, *Fields*, *Cells*, *Settings* and *How to cite* in one workbook |
+| `results.xlsx` | *Read me* (what every number means), *Summary*, *Comparisons*, *Sensitivity*, *Conditions*, *Shape*, *Fields*, *Cells*, *Settings* and *How to cite* in one workbook |
 | `summary.csv` | One row per condition: its value in each repetition, mean ± SD across repetitions, fold change, responders |
 | `comparisons.csv` | Each comparison in each repetition and across repetitions |
+| `sensitivity.csv` | Each comparison with every measure of N/C and for cells of matched size, and whether they agree |
+| `shape.csv` | Cell shape per repetition and condition (median cell and nucleus area, neighbours, solidity), against the condition's reference |
 | `per_condition.csv` | One row per repetition and condition: field values (mean ± SD), pooled cell statistics, fold change, responders, paper-method ratio |
 | `per_field.csv` | One row per field: per-cell summary, paper-method ratio and its threshold check, background, warnings |
-| `per_cell.csv` | One row per nucleus: position, area, perimeter, circularity, Nuc_Mean, Cyto_Mean, Background_Mean, Nuc_corr, Cyto_corr, N/C, C/N, and why it was not measured if it wasn't |
+| `per_cell.csv` | One row per nucleus: position, area, perimeter, circularity, solidity, cell area, neighbours, Nuc_Mean, Cyto_Mean, Background_Mean, Nuc_corr, Cyto_corr, N/C, C/N, the N/C of the same cell measured in the other ways, and why it was not measured if it wasn't |
 | `histograms.csv` | The paper method's normalised nuclear and cytoplasmic histograms |
-| `summary.png`, `cells.png`, `histograms.png` | Field values per condition in each repetition and across repetitions; per-cell distributions; paper histograms |
+| `summary.png`, `cells.png`, `histograms.png` | Field values per condition in each repetition and across repetitions; a SuperPlot of the cells (coloured by repetition, with each repetition's value); paper histograms |
 | `overlays/*.png` | What was measured in every field |
 | `settings.yaml` | Every setting, the experiment design and the input files. Reopen it with *File → Open settings / previous analysis* or `microscount run settings.yaml` to repeat the run. |
 | `CITATION.txt` | How to cite |
@@ -103,7 +107,7 @@ Fields from one dish are technical replicates, so the within-repetition test is 
 
 ### Checks
 
-Every field is checked as it is measured, and warnings appear in the preview, the log and the *Fields* sheet: a failed automatic threshold (and the fallback used for the nuclei), nuclei much smaller than in the rest of the run, specks smaller than a tenth of a nucleus that pass the size filter, saturated pixels, DAPI and target channels out of register, almost no cell-free area or a Background_Mean above half the cytoplasmic level, JPEG input, and fields where no cell passed the filters.
+Every field is checked as it is measured, and warnings appear in the preview, the log and the *Fields* sheet: a failed automatic threshold (and the fallback used for the nuclei), nuclei much smaller than in the rest of the run, a condition whose cells are more than 20% larger or smaller than its reference's (cell size by itself changes N/C), a comparison whose direction depends on how N/C is measured, specks smaller than a tenth of a nucleus that pass the size filter, saturated pixels, DAPI and target channels out of register, almost no cell-free area or a Background_Mean above half the cytoplasmic level, JPEG input, and fields where no cell passed the filters.
 
 ## Materials & Mechanics: SEM porosity
 
@@ -199,9 +203,11 @@ The laboratory's ImageJ protocol, automated for every cell:
 - **Boundary 2, cells:** the background-subtracted target is smoothed (Gaussian, σ = 2 px) and counts as cell where it is more than 3 noise SDs above the cell-free background; holes smaller than a tenth of a nucleus are filled and thin spurs removed. That contour lies outside the edge of a bright cell by the blur of the optics and of the smoothing, so near it the outline is moved in to the half maximum of the edge (half way between the background and the cell just inside); dim edges barely move. Every nucleus then grows into the cell area around it, brighter and nearer pixels first (a compact watershed seeded with the nuclei, like CellProfiler's secondary objects), so neighbouring cells meet along the dimmest line between them, or half way where the target shows none. Particles smaller than a tenth of a typical nucleus (debris) get no cell. The outline can instead follow an ImageJ threshold method or a manual value, exactly as that threshold draws it.
 - **Regions:** the nucleus, inside boundary 1; the cytoplasm, from boundary 1 to boundary 2 (the cell minus every nucleus in it); and the cell-free area of the field. The cytoplasm can instead be a ring 0.3 × the nucleus diameter wide around the nucleus, as in high-content screening (pixels closer to a neighbouring nucleus go to that nucleus, and only pixels on a cell count), or all cell pixels within reach of the nucleus (territory).
 - **Values:** Nuc_Mean, Cyto_Mean and Background_Mean of the background-subtracted target; Nuc_corr = Nuc_Mean − Background_Mean, Cyto_corr = Cyto_Mean − Background_Mean, N/C = Nuc_corr ÷ Cyto_corr and C/N = Cyto_corr ÷ Nuc_corr. The *Cells* sheet also gives each cell's area and cytoplasm pixels.
+- **The same cells, measured in other ways:** the rolling ball also removes part of a broad, flat cytoplasm, and how much depends on the cell's shape. So every cell is measured on the raw target as well, with the background of the cell-free area of the raw image (`nc_raw`); with *Measure intensities on: raw target* the raw values become the main measure and the rolling ball only finds the cells (`measure_on: raw`, `--measure-on raw`; then `nc_rolling_ball` is the other one). A second cytoplasm is measured with the same nuclei and background: the ring in a whole-cell run, the whole cell otherwise (`nc_ring` or `nc_cell`; `second_cytoplasm`). A gap of 1–2 px between the nucleus and its cytoplasm (`ring_gap_px`, `--ring-gap`) keeps blur from the nucleus out of the cytoplasm at low magnification; it is 0 by default, as in the protocol. The main measure decides which cells count.
+- **Cell shape:** each cell's nuclear solidity and neighbours (other nuclei within 2.5 nucleus diameters) are recorded with its areas. The *Shape* sheet compares each condition's median cell and nucleus area with its reference, and the *Sensitivity* sheet repeats every comparison for cells of matched size: within up to five classes of cell area (quantiles of both conditions' cells, at least 10 cells of each per class), averaged over the classes.
 - A cell is not measured, with the reason recorded, if its nucleus fails the size or circularity filter, if its nucleus or its outline touches the image edge or an excluded region, if it has fewer than 15 cytoplasm pixels, or if Cyto_corr ≤ 0. Optional: exclude saturated cells, clumps or irregular shapes.
 
-The whole-cell N/C is higher than the ring's: the thin edges of a cell are dimmer than the cytoplasm around the nucleus (the cell is thinner there, not poorer in the protein), and the whole cell includes them. How much depends on where boundary 2 lies, so compare conditions analysed with the same cell outline settings, and check the outlines in the preview.
+The whole-cell N/C is higher than the ring's: the thin edges of a cell are dimmer than the cytoplasm around the nucleus (the cell is thinner there, not poorer in the protein), and the whole cell includes them. How much depends on where boundary 2 lies, so compare conditions analysed with the same cell outline settings, and check the outlines in the preview. For the same reason a treatment that changes cell shape (spreading, rounding) changes the whole-cell N/C without moving the protein; at low numerical aperture the optical section is thicker than the cell, so intensities follow cell thickness as well. When the *Shape* sheet shows such a change, check the *Sensitivity* sheet: a result that holds with the ring and for cells of matched size does not come from cell shape.
 
 Every filter, the rolling-ball radius, the cytoplasm region, the cell outline threshold and the background can be changed in the settings.
 
@@ -275,6 +281,7 @@ microscount bio translocation path/to/images --size 50-inf --circularity 0.2-1 -
 microscount bio translocation path/to/images --cytoplasm ring          # perinuclear ring instead of the whole cell
 microscount bio translocation path/to/images --cell-threshold 12       # cell outlines at a grey value (or otsu, li …)
 microscount bio translocation path/to/images --nuclear-fallback none   # keep the nuclear threshold where it fails
+microscount bio translocation path/to/images --measure-on raw --ring-gap 2   # raw intensities; 2 px gap at the nucleus
 microscount bio combine results_rep1/ results_rep2/ --control "vehicle"   # repetitions analysed separately
 microscount run results/settings.yaml                                 # repeat a saved analysis (or a combine.yaml)
 
@@ -321,6 +328,7 @@ Please also cite the method papers for the analysis you used. These references a
 - **ImageJ routines (per-cell protocol):**
   - Schneider, C. A., Rasband, W. S., & Eliceiri, K. W. (2012). NIH Image to ImageJ: 25 years of image analysis. *Nature Methods*, 9(7), 671–675. https://doi.org/10.1038/nmeth.2089
   - Sternberg, S. R. (1983). Biomedical image processing. *Computer*, 16(1), 22–34. https://doi.org/10.1109/MC.1983.1654163
+- **SuperPlots (the cells chart):** Lord, S. J., Velle, K. B., Mullins, R. D., & Fritz-Laylin, L. K. (2020). SuperPlots: Communicating reproducibility and variability in cell biology. *Journal of Cell Biology*, 219(6), e202001064. https://doi.org/10.1083/jcb.202001064
 - **SEM porosity (original MATLAB code):**
   - Rabbani, A., & Salehi, S. (2017). Dynamic modeling of the formation damage and mud cake deposition using filtration theories coupled with SEM image processing. *Journal of Natural Gas Science and Engineering*, 42, 157–168. https://doi.org/10.1016/j.jngse.2017.02.047
   - Ezeakacha, C. P., Rabbani, A., Salehi, S., & Ghalambor, A. (2018). Integrated image processing and computational techniques to characterize formation damage. *SPE International Conference and Exhibition on Formation Damage Control*.

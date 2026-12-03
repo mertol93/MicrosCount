@@ -1,3 +1,4 @@
+import math
 import numpy as np
 import pytest
 import tifffile
@@ -122,11 +123,14 @@ def test_whole_cell_options(tmp_path):
         lo.summary["median_cell_area_px"]
     otsu = analyse_field(nuc, tgt, TranslocationSettings(cell_threshold="otsu"))
     assert otsu.summary["median_nc"] == pytest.approx(2.0, rel=0.15)
-    # the ring and the territory are still there
+    # the ring and the territory are still there, with the whole cell as the second cytoplasm unless that is off
     for region in ("ring", "territory"):
         res = analyse_field(nuc, tgt, TranslocationSettings(cytoplasm=region))
+        assert res.summary["median_nc"] == pytest.approx(2.0, rel=0.15) and res.summary["second_cytoplasm"] == "cell"
+        assert res.layers["cell_labels"] is not None and "nc_cell" in res.cells[0] and "cell_area_px" in res.cells[0]
+        res = analyse_field(nuc, tgt, TranslocationSettings(cytoplasm=region, second_cytoplasm="none"))
         assert res.layers["cell_labels"] is None and res.summary["median_nc"] == pytest.approx(2.0, rel=0.15)
-    assert "cell_area_px" not in res.cells[0]
+        assert "cell_area_px" not in res.cells[0] and "nc_cell" not in res.cells[0]
 
 
 def test_paper_method_is_compressed_towards_one(tmp_path):
@@ -380,3 +384,49 @@ def test_only_a_field_with_cells_switches_the_run():
     assert calls == [("2", True), ("3", True)]
     assert rs[1].summary["segmentation_fallback"] and rs[1].summary["nuclear_threshold_failed"] is False
     assert len(notes) == 1 and "failed in 1 of 3 fields" in notes[0] and "the nuclei of every field" in notes[0]
+
+
+# ---------------------------------------------------------------------- the same cells, measured in other ways
+
+
+def test_the_same_cells_measured_in_other_ways(tmp_path):
+    nuc, tgt, _ = _pair(tmp_path, ratio=2.0, seed=5, shape=(384, 384), spacing=56)
+    main = analyse_field(nuc, tgt, TranslocationSettings())
+    assert main.summary["measure_on"] == "corrected" and main.summary["second_cytoplasm"] == "ring"
+    ok = [c for c in main.cells if c["included"]]
+    # on the raw target: as a run that measures on the raw target, cell for cell
+    raw = {c["cell"]: c for c in analyse_field(nuc, tgt, TranslocationSettings(measure_on="raw")).cells}
+    assert ok and all(c["nc_raw"] == pytest.approx(raw[c["cell"]]["nc_ratio"], rel=1e-9) for c in ok)
+    assert all(raw[c["cell"]]["nc_rolling_ball"] == pytest.approx(c["nc_ratio"], rel=1e-9) for c in ok)
+    # the second cytoplasm: as a run with that cytoplasm (same background), both ways round
+    s0 = {"background": "none"}
+    whole = analyse_field(nuc, tgt, TranslocationSettings(**s0))
+    ring = analyse_field(nuc, tgt, TranslocationSettings(cytoplasm="ring", **s0))
+    w = {c["cell"]: c for c in whole.cells if c["included"]}
+    r = {c["cell"]: c for c in ring.cells if c["included"]}
+    both = set(w) & set(r)
+    assert len(both) > 20
+    assert all(w[k]["nc_ring"] == pytest.approx(r[k]["nc_ratio"], rel=1e-9) for k in both)
+    assert all(r[k]["nc_cell"] == pytest.approx(w[k]["nc_ratio"], rel=1e-9) for k in both)
+    assert whole.summary["median_nc_ring"] < whole.summary["median_nc"]  # the ring leaves out the dim cell edges
+    # off: no second cytoplasm, and no other image without the rolling ball
+    c = analyse_field(nuc, tgt, TranslocationSettings(second_cytoplasm="none", rolling_ball_radius=0)).cells[0]
+    assert "nc_ring" not in c and "nc_raw" not in c
+    for bad in ({"measure_on": "rawest"}, {"second_cytoplasm": "nucleus"}):
+        with pytest.raises(ValueError):
+            analyse_field(nuc, tgt, TranslocationSettings(**bad))
+
+
+def test_neighbours_and_solidity(tmp_path):
+    nuc, tgt, _ = _pair(tmp_path, ratio=2.0, seed=2, shape=(320, 320), spacing=40)
+    r = analyse_field(nuc, tgt, TranslocationSettings())
+    radius = r.summary["neighbour_radius_px"]
+    assert radius == pytest.approx(2.5 * r.summary["nucleus_diameter_px"])
+    xy = np.array([(c["x"], c["y"]) for c in r.cells])
+    a_ref = math.pi * (r.summary["nucleus_diameter_px"] / 2) ** 2
+    big = np.array([c["nucleus_area_px"] for c in r.cells]) >= 0.1 * a_ref
+    for i, c in enumerate(r.cells):
+        near = (np.hypot(*(xy[big] - xy[i]).T) <= radius).sum() - int(big[i])
+        assert c["neighbours"] == near
+    inner = [c["neighbours"] for c in r.cells if c["included"]]
+    assert np.median(inner) >= 3 and all(0.5 < c["nucleus_solidity"] <= 1.0 for c in r.cells if c["included"])

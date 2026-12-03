@@ -73,14 +73,79 @@ class ExperimentSummary:
     repetitions: list[str]
     measure: str  # what the field value is
     notes: list[str]
+    shape: list[dict] = field(default_factory=list)  # cell shape per repetition and condition (per-cell protocol)
+    sensitivity: list[dict] = field(default_factory=list)  # each comparison with the other measures of N/C
 
 
 # ---------------------------------------------------------------------- helpers (shared with other modules)
 
 from ..core.experiment import (  # noqa: E402
     describe as _stats, mean_sd as _mean_sd, order_groups as order_conditions, order_repetitions, paired as _paired,
-    read_csv as _read_csv, signed_pct as _signed_pct, to_float as _f, truthy as _true, welch as _welch,
+    paired_log as _paired_log, read_csv as _read_csv, signed_pct as _signed_pct, to_float as _f, truthy as _true,
+    welch as _welch,
 )
+
+# the other measures of N/C a per-cell run may hold: field column -> column suffix in the Sensitivity sheet
+OTHER_MEASURES = {"median_nc_raw": "raw", "median_nc_rolling_ball": "rolling_ball", "median_nc_ring": "ring",
+                  "median_nc_cell": "cell", "median_nc_territory": "territory"}
+SHAPE_CHANGE = 0.2  # a condition whose median cell (or nucleus) area differs from its reference by more is noted
+SIZE_BINS = 5  # size-matched comparison: at most this many classes of cell area (quantiles of both conditions' cells)
+SIZE_MIN_CELLS = 10  # cells each condition needs in a size class for the class to count
+SIZE_CELLS_PER_BIN = 25  # fewer classes for fewer cells: one class per this many cells of the smaller condition
+
+
+def _rep_name(rep: str) -> str:
+    """A repetition as text: "repetition 2" for a bare number, else its own label (e.g. "Rep 3")."""
+    return f"repetition {rep}" if str(rep)[:1].isdigit() else str(rep)
+
+
+def _median_of(cells: list[dict], key: str) -> float:
+    v = [x for x in (_f(c.get(key)) for c in cells) if math.isfinite(x)]
+    return float(np.median(v)) if v else NAN
+
+
+def _size_key(*groups: list[dict]) -> str:
+    """The size every cell of the groups has: the cell area (whole-cell outlines), else the nucleus area."""
+    every = [c for g in groups for c in g]
+    if every and all(math.isfinite(_f(c.get("cell_area_px"))) and _f(c.get("cell_area_px")) > 0 for c in every):
+        return "cell_area_px"
+    return "nucleus_area_px"
+
+
+def size_matched_ratio(cells_a: list[dict], cells_b: list[dict], key: str = "") -> tuple[float, float]:
+    """N/C of b against a for cells of matched size: (ratio, share of the cells compared).
+
+    The cells of both conditions are split into classes of log area (quantiles of the pooled cells): ``SIZE_BINS``,
+    or one per ``SIZE_CELLS_PER_BIN`` cells of the smaller condition, but at least two. In every class with at least
+    ``SIZE_MIN_CELLS`` cells of each condition, the log ratio of the median N/C is taken, and the classes are
+    averaged weighted by the smaller of their two cell counts.
+    """
+    key = key or _size_key(cells_a, cells_b)
+
+    def arrays(cells):
+        v = np.array([(_f(c.get("nc_ratio")), _f(c.get(key))) for c in cells], dtype=np.float64).reshape(-1, 2)
+        v = v[np.isfinite(v).all(axis=1) & (v[:, 0] > 0) & (v[:, 1] > 0)]
+        return v[:, 0], np.log(v[:, 1])
+
+    nc_a, la = arrays(cells_a)
+    nc_b, lb = arrays(cells_b)
+    if min(la.size, lb.size) < 2 * SIZE_MIN_CELLS:
+        return NAN, NAN
+    bins = int(min(SIZE_BINS, max(2, min(la.size, lb.size) // SIZE_CELLS_PER_BIN)))
+    edges = np.quantile(np.concatenate([la, lb]), np.linspace(0, 1, bins + 1))
+    ka = np.clip(np.searchsorted(edges, la, side="right") - 1, 0, bins - 1)
+    kb = np.clip(np.searchsorted(edges, lb, side="right") - 1, 0, bins - 1)
+    num = den = used = 0.0
+    for k in range(bins):
+        ia, ib = ka == k, kb == k
+        if ia.sum() >= SIZE_MIN_CELLS and ib.sum() >= SIZE_MIN_CELLS:
+            w = float(min(ia.sum(), ib.sum()))
+            num += w * (math.log(float(np.median(nc_b[ib]))) - math.log(float(np.median(nc_a[ia]))))
+            den += w
+            used += float(ia.sum() + ib.sum())
+    if den == 0:
+        return NAN, 0.0
+    return math.exp(num / den), used / (la.size + lb.size)
 
 
 # ---------------------------------------------------------------------- summary
@@ -201,12 +266,22 @@ def summarise_experiment(field_rows: list[dict], cell_rows: list[dict] | None,
     pairs = [tuple(c[:2]) for c in design.comparisons if len(c) >= 2]
     if not pairs and control:
         pairs = [(control, c) for c in order if c != control]
+    fold = {(r["repetition"], r["condition"]): r["fold_change"] for r in rows}
+    ref_of: dict[str, str] = {}
+    for r in rows:
+        ref_of.setdefault(r["condition"], r["fold_reference"])
     comp_rows: list[dict] = []
+    found: list[tuple[str, str]] = []
     for a_name, b_name in pairs:
         a, b = canon.get(condition_key(a_name)), canon.get(condition_key(b_name))
         if not a or not b:
             notes.append(f"comparison {a_name} vs {b_name}: condition not found")
             continue
+        found.append((a, b))
+        # both conditions against their own references (e.g. drug + stimulus vs drug, vehicle + stimulus vs vehicle):
+        # the ratio of their fold changes says whether the drug changes the response
+        ra, rb = ref_of.get(a, ""), ref_of.get(b, "")
+        of_folds = bool(ra and rb and len({a, b, ra, rb}) == 4)
         per_rep = []
         for rep in reps:
             fa, fb = F.get((rep, a)), F.get((rep, b))
@@ -217,26 +292,39 @@ def summarise_experiment(field_rows: list[dict], cell_rows: list[dict] | None,
             t, p = _welch(va, vb)
             d = mb - ma if math.isfinite(ma) and math.isfinite(mb) else NAN
             pct = 100 * (mb / ma - 1) if math.isfinite(d) and ma != 0 else NAN
-            comp_rows.append({"repetition": rep, "condition_a": a, "condition_b": b, "n_a": len(va), "n_b": len(vb),
-                              "mean_a": ma, "mean_b": mb, "difference": d, "difference_pct": pct, "welch_t": t,
-                              "welch_p": p, "test": "Welch t-test on field values (exploratory: fields are not "
-                                                    "independent experiments)"})
-            per_rep.append((rep, ma, mb, pct))
+            row = {"repetition": rep, "condition_a": a, "condition_b": b, "n_a": len(va), "n_b": len(vb),
+                   "mean_a": ma, "mean_b": mb, "difference": d, "difference_pct": pct,
+                   "ratio": mb / ma if math.isfinite(d) and ma > 0 else NAN, "welch_t": t, "welch_p": p,
+                   "test": "Welch t-test on field values (exploratory: fields are not independent experiments)"}
+            fa_, fb_ = (fold.get((rep, a), NAN), fold.get((rep, b), NAN)) if of_folds else (NAN, NAN)
+            if of_folds:
+                row.update(fold_reference_a=ra, fold_reference_b=rb, fold_change_a=fa_, fold_change_b=fb_,
+                           fold_ratio=fb_ / fa_ if math.isfinite(fa_) and math.isfinite(fb_) and fa_ > 0 else NAN)
+            comp_rows.append(row)
+            per_rep.append((rep, ma, mb, pct, fa_, fb_))
         if len(reps) > 1 and per_rep:
             ma = [x[1] for x in per_rep]
             mb = [x[2] for x in per_rep]
             pcts = [x[3] for x in per_rep if math.isfinite(x[3])]
             t, p = _paired(ma, mb)
+            lg = _paired_log(ma, mb)
             same = len({math.copysign(1, x) for x in pcts if x != 0}) <= 1 if pcts else False
-            comp_rows.append({
+            row = {
                 "repetition": "all", "condition_a": a, "condition_b": b, "n_repetitions": len(per_rep),
                 "mean_a": _mean_sd(ma)[0], "mean_b": _mean_sd(mb)[0],
                 "difference_pct": float(np.mean(pcts)) if pcts else NAN,
-                "per_repetition": "; ".join(f"{r}: {_signed_pct(x)}" for r, _, _, x in per_rep),
+                "per_repetition": "; ".join(f"{x[0]}: {_signed_pct(x[3])}" for x in per_rep),
                 "same_direction": same, "paired_t": t, "paired_p": p,
-                "test": "paired t-test on the repetition values" if math.isfinite(p) else
+                "ratio": lg["ratio"], "ratio_ci_low": lg["ci_low"], "ratio_ci_high": lg["ci_high"],
+                "paired_p_log": lg["p"],
+                "test": "paired t-test on the repetition values (and on their logarithms)" if math.isfinite(p) else
                         "at least 3 repetitions are needed for a test across repetitions",
-            })
+            }
+            if of_folds:
+                fl = _paired_log([x[4] for x in per_rep], [x[5] for x in per_rep])
+                row.update(fold_reference_a=ra, fold_reference_b=rb, fold_ratio=fl["ratio"],
+                           fold_ratio_ci_low=fl["ci_low"], fold_ratio_ci_high=fl["ci_high"], fold_ratio_p=fl["p"])
+            comp_rows.append(row)
 
     # ---- across repetitions
     overall: list[dict] = []
@@ -261,7 +349,112 @@ def summarise_experiment(field_rows: list[dict], cell_rows: list[dict] | None,
     if len(reps) < 3 and len(reps) > 1:
         notes.append(f"{len(reps)} repetitions: differences are reported per repetition; a test across repetitions "
                      "needs at least 3")
-    return ExperimentSummary(rows, comp_rows, overall, order, reps, measure, notes)
+    shape: list[dict] = []
+    sensitivity: list[dict] = []
+    if per_cell and C:
+        shape = _shape_table(C, reps, order, ref_of, notes)
+        sensitivity = _sensitivity(found, reps, F, C, notes)
+    return ExperimentSummary(rows, comp_rows, overall, order, reps, measure, notes, shape, sensitivity)
+
+
+def _shape_table(C: dict, reps: list[str], order: list[str], ref_of: dict, notes: list[str]) -> list[dict]:
+    """Median cell shape per repetition and condition, against the condition's reference; notes size changes."""
+    rows: list[dict] = []
+    by: dict[tuple[str, str], dict] = {}
+    for rep in reps:
+        for cond in order:
+            cells = C.get((rep, cond))
+            if not cells:
+                continue
+            row = {"repetition": rep, "condition": cond, "n_cells": len(cells),
+                   "median_cell_area_px": _median_of(cells, "cell_area_px"),
+                   "median_nucleus_area_px": _median_of(cells, "nucleus_area_px"),
+                   "median_neighbours": _median_of(cells, "neighbours"),
+                   "median_nucleus_solidity": _median_of(cells, "nucleus_solidity"),
+                   "median_circularity": _median_of(cells, "circularity")}
+            by[(rep, cond)] = row
+            rows.append(row)
+    changed: dict[tuple[str, str, str], list[tuple[str, float]]] = {}
+    for row in rows:
+        ref = ref_of.get(row["condition"], "")
+        row["reference"] = ref if ref != row["condition"] else ""
+        r0 = by.get((row["repetition"], ref)) if row["reference"] else None
+        for k, out in (("median_cell_area_px", "cell_area_vs_reference"),
+                       ("median_nucleus_area_px", "nucleus_area_vs_reference")):
+            x, x0 = row[k], (r0 or {}).get(k, NAN)
+            row[out] = x / x0 if math.isfinite(x) and math.isfinite(x0) and x0 > 0 else NAN
+        what = "cell" if math.isfinite(row["cell_area_vs_reference"]) else "nucleus"
+        x = row[f"{what}_area_vs_reference"]
+        if math.isfinite(x):
+            changed.setdefault((row["condition"], ref, what), []).append((row["repetition"], x))
+    for (cond, ref, what), xs in changed.items():
+        if any(abs(x - 1) > SHAPE_CHANGE for _, x in xs):
+            each = ", ".join(f"{x:.2f}× in {_rep_name(rep)}" for rep, x in xs)
+            notes.append(f"Cell size: the median {what} area of {cond} is {each} that of {ref}. Cell size by itself "
+                         "can change N/C (through cell thickness, and how much thin cell edge the cytoplasm holds): "
+                         "see the size-matched comparisons in the Sensitivity sheet.")
+    return rows
+
+
+SENSITIVITY_LABELS = {"difference_pct": "main measure", "difference_pct_raw": "raw intensities",
+                      "difference_pct_rolling_ball": "after the rolling ball",
+                      "difference_pct_ring": "perinuclear ring", "difference_pct_cell": "whole cell",
+                      "difference_pct_territory": "territory", "difference_pct_size_matched": "cells of matched size"}
+DIRECTION_MIN_PCT = 2.0  # a smaller difference has no direction when the measures are compared
+
+
+def _sensitivity(pairs: list[tuple[str, str]], reps: list[str], F: dict, C: dict, notes: list[str]) -> list[dict]:
+    """Each comparison with every measure of N/C the run holds, and for cells of matched size."""
+    keys = [k for k in OTHER_MEASURES if any(math.isfinite(_f(r.get(k))) for fr in F.values() for r in fr)]
+    cols = ["difference_pct"] + [f"difference_pct_{OTHER_MEASURES[k]}" for k in keys] + ["difference_pct_size_matched"]
+
+    def agree(row: dict) -> bool:
+        signs = {math.copysign(1, row[c]) for c in cols
+                 if math.isfinite(row.get(c, NAN)) and abs(row[c]) >= DIRECTION_MIN_PCT}
+        return len(signs) <= 1
+
+    out: list[dict] = []
+    for a, b in pairs:
+        per: list[dict] = []
+        for rep in reps:
+            fa, fb = F.get((rep, a)), F.get((rep, b))
+            if not fa or not fb:
+                continue
+            row = {"repetition": rep, "condition_a": a, "condition_b": b}
+            for key, col in [("median_nc", "difference_pct")] + [(k, f"difference_pct_{OTHER_MEASURES[k]}")
+                                                                 for k in keys]:
+                ma = _mean_sd([_f(r.get(key)) for r in fa])[0]
+                mb = _mean_sd([_f(r.get(key)) for r in fb])[0]
+                row[col] = 100 * (mb / ma - 1) if math.isfinite(ma) and math.isfinite(mb) and ma > 0 else NAN
+            ca, cb = C.get((rep, a), []), C.get((rep, b), [])
+            sk = _size_key(ca, cb)
+            ratio, share = size_matched_ratio(ca, cb, sk)
+            row["difference_pct_size_matched"] = 100 * (ratio - 1) if math.isfinite(ratio) else NAN
+            row["size_matched_share"] = share
+            sa, sb = _median_of(ca, sk), _median_of(cb, sk)
+            row["size_ratio"] = sb / sa if math.isfinite(sa) and math.isfinite(sb) and sa > 0 else NAN
+            row["size_measure"] = "cell area" if sk == "cell_area_px" else "nucleus area"
+            row["measures_agree"] = agree(row)
+            per.append(row)
+        out.extend(per)
+        if len(per) > 1:
+            row = {"repetition": "all", "condition_a": a, "condition_b": b}
+            for c in cols + ["size_ratio", "size_matched_share"]:
+                v = [r[c] for r in per if math.isfinite(r.get(c, NAN))]
+                row[c] = float(np.mean(v)) if v else NAN
+            row["size_measure"] = per[0]["size_measure"]
+            row["measures_agree"] = agree(row)
+            out.append(row)
+            per = per + [row]
+        split = [r for r in per if not r["measures_agree"]]
+        if split:
+            each = "; ".join(
+                ("across repetitions" if r["repetition"] == "all" else _rep_name(r["repetition"])) + ": " + ", ".join(
+                    f"{SENSITIVITY_LABELS[c]} {_signed_pct(r[c])}" for c in cols if math.isfinite(r.get(c, NAN)))
+                for r in split)
+            notes.append(f"{b} vs {a}: the direction of the difference depends on how N/C is measured ({each}). "
+                         "See the Sensitivity sheet.")
+    return out
 
 
 # ---------------------------------------------------------------------- saved results

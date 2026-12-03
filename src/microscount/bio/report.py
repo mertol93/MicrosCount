@@ -3,9 +3,12 @@
 A run analyses every field, summarises the experiment (conditions per repetition,
 fold changes, responders, comparisons; see ``bio.experiment``) and writes:
 
-``results.xlsx``       Read me, Summary, Comparisons, Conditions, Fields, Cells, Settings, How to cite
+``results.xlsx``       Read me, Summary, Comparisons, Sensitivity, Conditions, Shape, Fields, Cells, Settings,
+                       How to cite
 ``summary.csv``        one row per condition across repetitions
 ``comparisons.csv``    each comparison per repetition and across repetitions
+``sensitivity.csv``    each comparison with the other measures of N/C and for cells of matched size
+``shape.csv``          cell shape per repetition and condition
 ``per_condition.csv``  one row per repetition and condition
 ``per_field.csv``      one row per field (image pair)
 ``per_cell.csv``       one row per nucleus, measured or not
@@ -35,12 +38,17 @@ from ..core.report import (  # noqa: F401 - default_output_dir is re-exported
     INK, INK2, SERIES, SERIES_2, SURFACE, Progress, _figure, _points_with_mean, _ref_line, _safe, _settings_rows,
     _style, write_csv, write_settings_yaml, write_xlsx,
 )
-from .experiment import ExperimentDesign, ExperimentSummary, combine_result_folders, summarise_experiment
+from .experiment import (
+    DIRECTION_MIN_PCT, SIZE_BINS, SIZE_MIN_CELLS, ExperimentDesign, ExperimentSummary, combine_result_folders,
+    summarise_experiment,
+)
 from .translocation import (
-    FieldResult, FieldSpec, TranslocationSettings, analyse_field, fallback_method, fallback_smoothing,
+    NEIGHBOUR_RADIUS, FieldResult, FieldSpec, TranslocationSettings, analyse_field, fallback_method,
+    fallback_smoothing,
 )
 
 REPETITION_COLOURS = ("#2a78d6", "#eb6834", "#1baf7a")  # categorical slots 1-3 (validated for scatter)
+REPETITION_MARKERS = ("o", "s", "^", "D", "v", "P", "X", "*")  # more repetitions than colours
 NUCLEAR_COLOUR = SERIES  # categorical slot 1
 CYTO_COLOUR = SERIES_2  # categorical slot 2
 
@@ -48,10 +56,12 @@ FIELD_FIRST = [
     "field", "condition", "repetition", "method", "nuclear_file", "target_file",
     # per-cell lab protocol
     "n_cells_analysed", "median_nc", "q1_nc", "q3_nc", "mean_nc", "sd_nc", "median_cn", "mean_cn",
-    "mean_nuc_corr", "mean_cyto_corr", "background_mean", "background_source", "rolling_ball_radius",
+    "median_nc_raw", "median_nc_rolling_ball", "median_nc_ring", "median_nc_cell", "median_nc_territory",
+    "mean_nuc_corr", "mean_cyto_corr", "background_mean", "background_source", "rolling_ball_radius", "measure_on",
     "responder_fraction", "n_particles", "n_nuclei", "excluded_cells", "nucleus_diameter_px", "cytoplasm_region",
-    "cell_outline_threshold", "median_cell_area_px", "segmentation_method", "segmentation_fallback",
-    "nuclear_threshold_failed", "segmentation_snr",
+    "second_cytoplasm", "cell_outline_threshold", "median_cell_area_px", "median_nucleus_area_px", "median_neighbours",
+    "neighbour_radius_px", "segmentation_method", "segmentation_fallback", "nuclear_threshold_failed",
+    "segmentation_snr",
     # paper method
     "paper_ratio", "paper_ok", "paper_nuclear_mean", "paper_cytoplasm_mean", "paper_nuclear_area_px",
     "paper_cytoplasm_area_px", "nuclear_threshold", "target_threshold", "threshold_method", "nuclei_count",
@@ -59,9 +69,10 @@ FIELD_FIRST = [
 ]
 CELL_FIRST = [
     "field", "condition", "repetition", "cell", "included", "exclusion_reason", "nc_ratio", "cn_ratio", "nuc_mean",
-    "cyto_mean", "background_mean", "nuc_corr", "cyto_corr", "log2_nc", "dapi_mean", "nucleus_area_px",
-    "nucleus_area_um2", "nucleus_perimeter_px", "circularity", "nuclear_pixels", "cytoplasm_pixels", "cell_area_px",
-    "cell_area_um2", "x", "y",
+    "cyto_mean", "background_mean", "nuc_corr", "cyto_corr", "log2_nc", "nc_raw", "nc_rolling_ball", "nc_ring",
+    "nc_cell", "nc_territory", "dapi_mean", "nucleus_area_px", "nucleus_area_um2", "nucleus_perimeter_px",
+    "circularity", "nucleus_solidity", "nuclear_pixels", "cytoplasm_pixels", "cell_area_px", "cell_area_um2",
+    "neighbours", "x", "y",
 ]
 COND_FIRST = [
     "repetition", "condition", "n_fields", "n_cells", "field_median_nc_mean", "field_median_nc_sd",
@@ -72,8 +83,16 @@ COND_FIRST = [
 ]
 SUMMARY_FIRST = ["condition", "n_repetitions", "n_fields", "n_cells", "mean", "sd", "sem"]
 COMP_FIRST = ["repetition", "condition_a", "condition_b", "n_a", "n_b", "n_repetitions", "mean_a", "mean_b",
-              "difference", "difference_pct", "per_repetition", "same_direction", "welch_t", "welch_p", "paired_t",
-              "paired_p", "test"]
+              "difference", "difference_pct", "ratio", "ratio_ci_low", "ratio_ci_high", "per_repetition",
+              "same_direction", "welch_t", "welch_p", "paired_t", "paired_p", "paired_p_log", "fold_reference_a",
+              "fold_reference_b", "fold_change_a", "fold_change_b", "fold_ratio", "fold_ratio_ci_low",
+              "fold_ratio_ci_high", "fold_ratio_p", "test"]
+SENS_FIRST = ["repetition", "condition_a", "condition_b", "difference_pct", "difference_pct_raw",
+              "difference_pct_rolling_ball", "difference_pct_ring", "difference_pct_cell", "difference_pct_territory",
+              "difference_pct_size_matched", "size_matched_share", "size_ratio", "size_measure", "measures_agree"]
+SHAPE_FIRST = ["repetition", "condition", "n_cells", "median_cell_area_px", "median_nucleus_area_px",
+               "median_neighbours", "median_nucleus_solidity", "median_circularity", "reference",
+               "cell_area_vs_reference", "nucleus_area_vs_reference"]
 
 
 # ---------------------------------------------------------------------- figures
@@ -131,7 +150,7 @@ def experiment_figure(path: Path, exp: ExperimentSummary, field_rows: list[dict]
                     ys.append(row[key])
             colour = REPETITION_COLOURS[j] if len(reps) <= 3 else SERIES
             ax.scatter(xs, ys, s=34, color=colour, edgecolor=SURFACE, linewidth=1.2, zorder=3,
-                       label=f"repetition {rep}" if len(reps) <= 3 else None)
+                       label=_rep_label(rep) if len(reps) <= 3 else None)
         for i, o in enumerate(exp.overall):
             if math.isfinite(o["mean"]):
                 sd = o["sd"] if math.isfinite(o["sd"]) else 0.0
@@ -150,12 +169,95 @@ def experiment_figure(path: Path, exp: ExperimentSummary, field_rows: list[dict]
     return path
 
 
-def cells_figure(path: Path, field_rows: list[dict], cell_rows: list[dict], order: list[str],
-                 exclude_failed: bool = True) -> Path | None:
-    """Per-cell N/C per condition (all repetitions), and the paper-method ratio per field."""
+def _rep_label(rep: str) -> str:
+    """A repetition in a legend: "repetition 2" for a bare number, else its own label (e.g. "Rep 3")."""
+    return f"repetition {rep}" if str(rep)[:1].isdigit() else str(rep)
+
+
+def superplot(ax, field_rows: list[dict], cell_rows: list[dict], order: list[str], rng: np.random.Generator) -> None:
+    """SuperPlot (Lord et al. 2020): the cells coloured by repetition, each repetition's value on top of them.
+
+    A repetition's value is the mean of its field medians, as in the analysis; the values of one repetition are
+    joined across conditions, and the black bar is their mean.
+    """
     from .experiment import _f, _true
     from .pairing import condition_key
+    from ..core.experiment import order_repetitions
 
+    field_rep = {str(r.get("field")): str(r.get("repetition") or "1") for r in field_rows}
+    reps = order_repetitions([str(r.get("repetition") or "1") for r in field_rows])
+    # three hues tell repetitions apart in a scatter; past three, one hue and a marker shape for each repetition
+    few = len(reps) <= len(REPETITION_COLOURS)
+    colour = {rep: (REPETITION_COLOURS[j] if few else SERIES) for j, rep in enumerate(reps)}
+    marker = {rep: ("o" if few else REPETITION_MARKERS[j % len(REPETITION_MARKERS)]) for j, rep in enumerate(reps)}
+    pos = {condition_key(c): i for i, c in enumerate(order)}
+    cells: dict[tuple[str, int], list[float]] = {}
+    for x in cell_rows:
+        i = pos.get(condition_key(str(x.get("condition") or "(none)")))
+        v = _f(x.get("nc_ratio"))
+        if i is None or not _true(x.get("included", True)) or not (math.isfinite(v) and v > 0):
+            continue
+        rep = str(x.get("repetition") or field_rep.get(str(x.get("field")), "1") or "1")
+        cells.setdefault((rep, i), []).append(v)
+    values: dict[tuple[str, int], list[float]] = {}
+    for r in field_rows:
+        i = pos.get(condition_key(str(r.get("condition") or "(none)")))
+        v = _f(r.get("median_nc"))
+        if i is not None and math.isfinite(v):
+            values.setdefault((str(r.get("repetition") or "1"), i), []).append(v)
+    every = np.concatenate([np.asarray(v) for v in cells.values()]) if cells else np.array([])
+    cap = max(200, 1500 // max(1, len(reps)))
+    xs_, ys_, cs_ = [], [], []
+    for (rep, i), v in sorted(cells.items()):
+        v = np.asarray(v)
+        show = v if v.size <= cap else rng.choice(v, cap, replace=False)
+        xs_.append(i + rng.uniform(-0.28, 0.28, show.size))
+        ys_.append(show)
+        cs_ += [colour[rep]] * show.size
+    if cs_:  # in random order, so that no repetition hides the others
+        k = rng.permutation(len(cs_))
+        ax.scatter(np.concatenate(xs_)[k], np.concatenate(ys_)[k], s=4, c=np.array(cs_)[k], alpha=0.22, linewidth=0,
+                   zorder=2)
+    means: dict[int, list[float]] = {}
+    for j, rep in enumerate(reps):
+        xs, ys = [], []
+        for i in range(len(order)):
+            v = values.get((rep, i))
+            if v:
+                xs.append(i + (j - (len(reps) - 1) / 2) * 0.1)
+                ys.append(float(np.mean(v)))
+                means.setdefault(i, []).append(ys[-1])
+        if not xs:
+            continue
+        ax.plot(xs, ys, color=colour[rep], linewidth=0.8, alpha=0.35, zorder=3)
+        ax.scatter(xs, ys, s=46, color=colour[rep], marker=marker[rep], edgecolor=SURFACE, linewidth=1.3, zorder=4,
+                   label=_rep_label(rep))
+    for i, v in means.items():
+        ax.plot([i - 0.3, i + 0.3], [np.mean(v)] * 2, color=INK, linewidth=1.8, zorder=5)
+    ax.set_xticks(range(len(order)))
+    long = max((len(c) for c in order), default=0) > 10
+    ax.set_xticklabels(order, rotation=20 if long else 0, ha="right" if long else "center", color=INK)
+    ax.set_xlim(-0.6, len(order) - 0.4)
+    _ref_line(ax, 1.0, "N = C")
+    ax.set_ylabel("N/C = Nuc_corr / Cyto_corr", color=INK, fontsize=10)
+    ax.set_title("Cells by repetition (SuperPlot)", color=INK, fontsize=10, loc="left")
+    top = float(np.percentile(every, 99.5)) if every.size else 2.0  # the top 0.5% of the cells are out of view
+    room = 0.05
+    if len(reps) > 1:  # the legend in one row when it fits the panel, above the cells
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+
+        r = FigureCanvasAgg(ax.figure).get_renderer()
+        kw = dict(frameon=False, fontsize=8, labelcolor=INK, loc="upper left", handletextpad=0.2, columnspacing=1.0)
+        leg = ax.legend(ncol=len(reps), **kw)
+        if leg.get_window_extent(r).width > ax.get_window_extent(r).width:
+            leg = ax.legend(ncol=1 if few else 2, **kw)
+        room = leg.get_window_extent(r).height / ax.get_window_extent(r).height + 0.06
+    ax.set_ylim(0, top / max(0.4, 1.0 - room))
+
+
+def cells_figure(path: Path, field_rows: list[dict], cell_rows: list[dict], order: list[str],
+                 exclude_failed: bool = True) -> Path | None:
+    """SuperPlot of the per-cell N/C per condition, and the paper-method ratio per field."""
     if not field_rows:
         return None
     per_cell = bool(cell_rows)
@@ -166,32 +268,7 @@ def cells_figure(path: Path, field_rows: list[dict], cell_rows: list[dict], orde
     if per_cell:
         ax = axes[0]
         _style(ax)
-        data = []
-        for c in order:
-            key = condition_key(c)
-            v = np.array([_f(x.get("nc_ratio")) for x in cell_rows
-                          if _true(x.get("included", True)) and condition_key(str(x.get("condition") or "(none)")) == key])
-            data.append(v[np.isfinite(v) & (v > 0)])
-        for i, v in enumerate(data):
-            if v.size == 0:
-                continue
-            show = v if v.size <= 1500 else rng.choice(v, 1500, replace=False)
-            ax.scatter(i + rng.uniform(-0.25, 0.25, show.size), show, s=4, color=SERIES, alpha=0.25, linewidth=0, zorder=2)
-        ax.boxplot([d if d.size else [np.nan] for d in data], positions=range(len(order)), widths=0.55,
-                   whis=(5, 95), showfliers=False, patch_artist=False,
-                   medianprops={"color": INK, "linewidth": 1.6},
-                   boxprops={"color": INK, "linewidth": 0.9}, whiskerprops={"color": INK, "linewidth": 0.9},
-                   capprops={"color": INK, "linewidth": 0.9})
-        for i, v in enumerate(data):
-            if v.size:
-                ax.annotate(f"{np.median(v):.2f}", xy=(i, np.percentile(v, 95)), xytext=(0, 4), textcoords="offset points",
-                            ha="center", va="bottom", fontsize=8, color=INK2)
-        ax.set_xticks(range(len(order)))
-        long = max((len(c) for c in order), default=0) > 10
-        ax.set_xticklabels(order, rotation=20 if long else 0, ha="right" if long else "center", color=INK)
-        _ref_line(ax, 1.0, "N = C")
-        ax.set_ylabel("N/C = Nuc_corr / Cyto_corr", color=INK, fontsize=10)
-        ax.set_title("Per cell, all repetitions (box: IQR, whiskers: 5–95%)", color=INK, fontsize=10, loc="left")
+        superplot(ax, field_rows, cell_rows, order, rng)
         k = 1
     ax = axes[k]
     _style(ax)
@@ -257,8 +334,13 @@ def histogram_figure(path: Path, per_condition: dict[str, dict]) -> Path | None:
 # ---------------------------------------------------------------------- tables
 
 
+REGION_NAMES = {"cell": "the whole cell", "ring": "a perinuclear ring", "territory": "the territory of the nucleus"}
+
+
 def readme_text(exp: ExperimentSummary, design: ExperimentDesign, n_fields: int, n_warned: int,
-                source: str = "", cytoplasm: str = "") -> str:
+                source: str = "", cytoplasm: str = "", measure_on: str = "corrected",
+                others: tuple[str, ...] = ()) -> str:
+    """The Read me sheet; ``others`` are the other measures of N/C the cells have (e.g. "nc_raw", "nc_ring")."""
     reps = exp.repetitions
     per_cell = exp.measure.startswith("median")
     rule = next((r.get("responder_rule") for r in exp.conditions if r.get("responder_rule")), "")
@@ -271,10 +353,16 @@ def readme_text(exp: ExperimentSummary, design: ExperimentDesign, n_fields: int,
         "Summary        one row per condition: its value in each repetition, mean ± SD across repetitions, "
         "fold change and responders",
         "Comparisons    each comparison in each repetition, then across repetitions",
-        "Conditions     one row per repetition and condition: field values, pooled cells, fold change, responders, "
-        "paper-method ratio",
-        "Fields         one row per field (image pair), with its warnings",
     ]
+    if exp.sensitivity:
+        lines.append("Sensitivity    each comparison with the other measures of N/C and for cells of matched size: "
+                     "does the result depend on how N/C is measured?")
+    lines.append("Conditions     one row per repetition and condition: field values, pooled cells, fold change, "
+                 "responders, paper-method ratio")
+    if exp.shape:
+        lines.append("Shape          cell shape per repetition and condition (median cell and nucleus area, "
+                     "neighbours), against the condition's reference")
+    lines.append("Fields         one row per field (image pair), with its warnings")
     if per_cell:
         lines.append("Cells          one row per nucleus found, measured or not (with the reason)")
     lines += [
@@ -287,12 +375,21 @@ def readme_text(exp: ExperimentSummary, design: ExperimentDesign, n_fields: int,
                           "cell outlined on the target channel)",
                   "ring": "Cyto_Mean in a ring around the nucleus",
                   "territory": "Cyto_Mean in the cell pixels within reach of the nucleus"}.get(cytoplasm, "")
+        image = ("the raw target channel (the rolling ball only finds the cells)" if measure_on == "raw" else
+                 "the target channel after the rolling ball")
         lines.append("N/C per cell = Nuc_corr / Cyto_corr, Nuc_corr = Nuc_Mean − Background_Mean, Cyto_corr = "
-                     "Cyto_Mean − Background_Mean (target channel after the rolling ball; Background_Mean from the "
-                     "cell-free area).")
+                     f"Cyto_Mean − Background_Mean, on {image}; Background_Mean from the cell-free area.")
         if region:
             lines.append(f"Nuc_Mean inside the nucleus; {region}; both measured on the target channel only.")
         lines.append("Field value = median N/C of the cells measured in the field.")
+        what = {"nc_raw": "nc_raw (on the raw target, with the background of its cell-free area)",
+                "nc_rolling_ball": "nc_rolling_ball (after the rolling ball, with the background of its cell-free "
+                                   "area)"}
+        also = [what.get(k) or f"{k} (with {REGION_NAMES.get(k[3:], k[3:])} as the cytoplasm)" for k in others]
+        if also:
+            lines.append("The same cells measured in other ways (Cells sheet; their field medians in the Fields "
+                         "sheet): " + "; ".join(also) + ". The main measure decides which cells count.")
+        lines.append(f"Neighbours = other nuclei whose centre lies within {NEIGHBOUR_RADIUS:g} nucleus diameters.")
     else:
         lines.append("Field value = paper-method N/C (Noursadeghi et al. 2008): mean target intensity in the nuclear "
                      "mask / in the target mask minus the nuclear mask.")
@@ -309,8 +406,18 @@ def readme_text(exp: ExperimentSummary, design: ExperimentDesign, n_fields: int,
         "Comparisons within a repetition: Welch t-test on the field values. Exploratory: fields of one dish are not "
         "independent experiments.",
         "Comparisons across repetitions: difference in each repetition, whether its direction agrees, and a paired "
-        "t-test on the repetition values when there are at least 3 repetitions.",
+        "t-test on the repetition values when there are at least 3 repetitions. Ratio = geometric mean of B/A over "
+        "the repetitions, with its 95% confidence interval and a paired t-test on the logarithms (paired_p_log).",
+        "Fold ratio: when A and B each have their own reference (e.g. drug + stimulus against drug, vehicle + "
+        "stimulus against vehicle), fold change of B / fold change of A; 1 = the same response. Across repetitions: "
+        "geometric mean, 95% confidence interval and paired t-test on the log fold changes (fold_ratio_p).",
     ]
+    if exp.sensitivity:
+        lines.append(f"Sensitivity: the difference B vs A with every measure of N/C the run holds; cells of matched "
+                     f"size = the median N/C of B against A within {SIZE_BINS} classes of cell area (nucleus area "
+                     f"without cell outlines), averaged over the classes with at least {SIZE_MIN_CELLS} cells of "
+                     f"each; size_matched_share = the share of the cells in those classes. measures_agree = no two "
+                     f"measures differ in direction (differences under {DIRECTION_MIN_PCT:g}% count as none).")
     if design.exclude_failed_paper_fields:
         lines.append("Paper-method means leave out fields whose automatic threshold failed (Fields sheet: paper_ok = "
                      "False; nuclear mask above 60% or below 0.2% of the field, or target mask above 97% or below "
@@ -334,14 +441,29 @@ def write_experiment(out: Path, exp: ExperimentSummary, field_rows: list[dict], 
     }
     if exp.comparisons:
         files["comparisons"] = write_csv(out / "comparisons.csv", exp.comparisons, COMP_FIRST)
+    if exp.sensitivity:
+        files["sensitivity"] = write_csv(out / "sensitivity.csv", exp.sensitivity, SENS_FIRST)
+    if exp.shape:
+        files["shape"] = write_csv(out / "shape.csv", exp.shape, SHAPE_FIRST)
     if cell_rows:
         files["per_cell"] = write_csv(out / "per_cell.csv", cell_rows, CELL_FIRST)
     n_warned = sum(1 for r in field_rows if str(r.get("warnings") or "").strip())
-    cytoplasm = next((str(r["cytoplasm_region"]) for r in field_rows if r.get("cytoplasm_region")), "")
-    readme = readme_text(exp, design, len(field_rows), n_warned, source, cytoplasm)
+
+    def setting(key: str, default: str = "") -> str:
+        return next((str(r[key]) for r in field_rows if str(r.get(key) or "").strip()), default)
+
+    others = tuple(k for k in ("nc_raw", "nc_rolling_ball", "nc_ring", "nc_cell", "nc_territory")
+                   if any(f"median_{k}" in r for r in field_rows))
+    readme = readme_text(exp, design, len(field_rows), n_warned, source, setting("cytoplasm_region"),
+                         setting("measure_on", "corrected"), others)
     cite = citation_text("translocation")
-    sheets = {"Read me": [], "Summary": exp.overall, "Comparisons": exp.comparisons, "Conditions": exp.conditions,
-              "Fields": field_rows}
+    sheets = {"Read me": [], "Summary": exp.overall, "Comparisons": exp.comparisons}
+    if exp.sensitivity:
+        sheets["Sensitivity"] = exp.sensitivity
+    sheets["Conditions"] = exp.conditions
+    if exp.shape:
+        sheets["Shape"] = exp.shape
+    sheets["Fields"] = field_rows
     if cell_rows:
         sheets["Cells"] = cell_rows
     if errors:
@@ -352,8 +474,8 @@ def write_experiment(out: Path, exp: ExperimentSummary, field_rows: list[dict], 
     if not exp.comparisons:
         sheets.pop("Comparisons")
     x = write_xlsx(out / "results.xlsx", sheets,
-                   {"Summary": SUMMARY_FIRST, "Comparisons": COMP_FIRST, "Conditions": COND_FIRST,
-                    "Fields": FIELD_FIRST, "Cells": CELL_FIRST},
+                   {"Summary": SUMMARY_FIRST, "Comparisons": COMP_FIRST, "Sensitivity": SENS_FIRST,
+                    "Conditions": COND_FIRST, "Shape": SHAPE_FIRST, "Fields": FIELD_FIRST, "Cells": CELL_FIRST},
                    notes={"Read me": readme, "How to cite": cite})
     if x:
         files["excel"] = x
